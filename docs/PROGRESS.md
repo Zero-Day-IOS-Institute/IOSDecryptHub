@@ -1,3 +1,20 @@
+# 2026-12-16 v2.0.2 安装/卸载/更新生命周期二次加固
+
+- **安装与升级加固（`postinst`）**：按服务名 `bootout` 双 daemon 并对 `launchctl bootstrap` 增加异步退出的 1 秒重试，防止升级瞬间偶发 `EIO`；仅重启 Manager 自身进程（绝不触碰用户目标 App），避免升级后继续复用旧 Manager 内存映射；构建时正确透传 `IDH_SOURCE_COMMIT` 写入 `DEBIAN/control` 与 `source-commit.txt`。
+- **卸载彻底清净（`prerm` / `postrm`）**：在 `prerm`（`dpkg` 删除 `.app` 前）执行 `uicache -u` + 停双 daemon + 结束 Manager 自身，配合 `postrm` 双保险彻底杜绝幽灵图标；`remove` 同步清理 `iosdecrypthub-sessions.log`、锁文件与缓存并保留 `/private/var/db/idhjd-v1` 及用户 scope；`purge` 连同 `updater.state.plist`（`/var/mobile` 与 jbroot）在内全部清零。`tests/package_lifecycle_test.py` 扩展为 `install` / `upgrade` / `remove` / `purge` 4 场景全覆盖（含 `bootstrap` 首次 EIO 重试桩测试）。
+
+# 2026-12-16 v2.0.1 卸载清理、更新红点与一键加源优化
+
+- **干净卸载与生命周期收口（`build_deb.sh`）**：新增 `DEBIAN/prerm`（删文件前按服务名 `bootout` 停用 `com.iosdecrypthub.updated` 与 `com.iosdecrypthub.sessions` 并清理 `/private/var/run/idhjd-v1.sock`）；`DEBIAN/postrm` 在 `remove`/`purge` 时补齐 `uicache -u`（失败回退 `uicache -a`）即时移除桌面图标并清理缓存 `/var/mobile/Library/Caches/com.iosdecrypthub` 与 `/var/log/iosdecrypthub-updated.log`；`remove`/`upgrade` 继续保留 `/private/var/db/idhjd-v1` 与用户 scope，`purge` 彻底清净。新增 `tests/package_lifecycle_test.py` 覆盖 `upgrade`/`remove`/`purge` 三场景。
+- **Manager 更新感知与一键加源**：`DHRootViewController` 设置图标增加新版本红点提示（监听 `DH_NOTIFY_STATE`）；`DHConfigStore` / `DHSettingsViewController` 新增一键唤起 Sileo（`sileo://source/...`）或 Zebra（`zbra://sources/add/...`）添加官方越狱源入口（无包管理器时自动复制源地址）。
+- **验证边界说明**：已通过 Mac Xcode iOS SDK 双架构（Rootless `arm64` + RootHide `arm64/arm64e`）完整 `make deb` 编译、签名、Mach-O/控制脚本/架构门禁及 macOS 原生回归测试；本轮测试手机离线未接入，真机实装卸载回执待设备在线后补验，不将主机/SDK 编译冒充为真机复测。
+
+# 2026-12-16 v2.0.0 正式发布收尾
+
+- 基于已双机验收的 2.0.0 冻结运行基线（Rootless `bd96b811...4a4a10e6`、RootHide `2517cb42...15e049`；本轮未修改任何原生运行时代码与已验收二进制字节），发布 `IOSDecryptHub v2.0.0` GitHub Release（保留 `releases/latest` 指向 `v1.27.5` 以兼容旧单引擎更新器）并同步签名 APT 源（`https://ios.decrypthub.com`）与官网。
+- 配套电脑端 `idh-cli` 升至 `2.0.0`（移除桌面 Web 面板、面向 AI Agent 的标准 MCP + CLI，松绑同协议 `2.x.y` 跨端小版本匹配）并同步发布至 PyPI 与 GitHub Component Release；两仓 `contracts/idh-device-v1.json` 保持逐字节一致。
+- 历史双机验收范围与限制继续以 2026-11-30 / 2026-11-28 记录为准，不将本次文档/合同元数据收尾表述为新的真机复测。
+
 # 2026-11-28 phase30 补验与限定交付
 
 ## 2026-11-30：监听架构门定向修正（隔离分支，不发布）

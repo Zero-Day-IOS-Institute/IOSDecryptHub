@@ -393,13 +393,15 @@ printf '%s\n' \
     '<key>StandardErrorPath</key><string>/var/log/iosdecrypthub-updated.log</string>' \
     '</dict></plist>' > "\$LAUNCHD_PLIST"
 if command -v launchctl >/dev/null 2>&1; then
-    launchctl bootout system "\$LAUNCHD_PLIST" 2>/dev/null || true
-    launchctl bootstrap system "\$LAUNCHD_PLIST" 2>/dev/null || launchctl load "\$LAUNCHD_PLIST" 2>/dev/null || true
+    launchctl bootout system/com.iosdecrypthub.updated 2>/dev/null || launchctl bootout system "\$LAUNCHD_PLIST" 2>/dev/null || true
+    launchctl bootstrap system "\$LAUNCHD_PLIST" 2>/dev/null || { sleep 1; launchctl bootstrap system "\$LAUNCHD_PLIST" 2>/dev/null; } || launchctl load "\$LAUNCHD_PLIST" 2>/dev/null || true
     SESSION_PLIST="${PREFIX}/Library/LaunchDaemons/com.iosdecrypthub.sessions.plist"
     launchctl bootout system/com.iosdecrypthub.sessions 2>/dev/null || true
-    launchctl bootstrap system "\$SESSION_PLIST" 2>/dev/null || launchctl load "\$SESSION_PLIST" 2>/dev/null \
+    launchctl bootstrap system "\$SESSION_PLIST" 2>/dev/null || { sleep 1; launchctl bootstrap system "\$SESSION_PLIST" 2>/dev/null; } || launchctl load "\$SESSION_PLIST" 2>/dev/null \
         || echo "IOSDecryptHub: could not register the device session service" >&2
 fi
+# 仅结束旧版 Manager 自身进程（绝不触碰任何用户目标 App），避免升级后继续复用旧内存映射
+killall -9 "$APP_NAME" 2>/dev/null || true
 # 刷新主屏幕图标（失败不阻断安装）
 if command -v uicache >/dev/null 2>&1; then
     uicache -p "${PREFIX}/Applications/$APP_NAME.app" 2>/dev/null || true
@@ -408,20 +410,77 @@ exit 0
 POSTINST
     chmod 0755 "$STAGE/DEBIAN/postinst"
 
+    cat > "$STAGE/DEBIAN/prerm" << PRERM
+#!/bin/sh
+set -e
+if [ "\$1" = "remove" ] || [ "\$1" = "deconfigure" ]; then
+    LAUNCHD_PLIST="${PREFIX}/Library/LaunchDaemons/com.iosdecrypthub.updated.plist"
+    if command -v launchctl >/dev/null 2>&1; then
+        launchctl bootout system/com.iosdecrypthub.updated 2>/dev/null || launchctl bootout system "\$LAUNCHD_PLIST" 2>/dev/null || true
+        launchctl bootout system/com.iosdecrypthub.sessions 2>/dev/null || true
+    fi
+    # 仅结束 Manager 自身，并在 dpkg 删除 .app 前注销桌面图标（部分 uikittools 依赖 Info.plist）
+    killall -9 "$APP_NAME" 2>/dev/null || true
+    if command -v uicache >/dev/null 2>&1; then
+        uicache -u "${PREFIX}/Applications/$APP_NAME.app" 2>/dev/null || true
+    fi
+    # RootHide 下 dpkg 脚本跑在 jbroot 内，真实 iOS 根文件系统挂载在 /rootfs
+    ROOT_BASES="/"
+    if [ -d "/rootfs/private/var" ]; then
+        ROOT_BASES="/ /rootfs"
+    fi
+    for _BASE in \$ROOT_BASES; do
+        _B="\${_BASE%/}"
+        rm -f "\${_B}/private/var/run/idhjd-v1.sock" 2>/dev/null || true
+    done
+fi
+exit 0
+PRERM
+    chmod 0755 "$STAGE/DEBIAN/prerm"
+
     cat > "$STAGE/DEBIAN/postrm" << POSTRM
 #!/bin/sh
 set -e
-if [ "\$1" = "remove" ]; then
-    LAUNCHD_PLIST="${PREFIX}/Library/LaunchDaemons/com.iosdecrypthub.updated.plist"
+ROOT_BASES="/"
+if [ -d "/rootfs/private/var" ]; then
+    ROOT_BASES="/ /rootfs"
+fi
+if [ "\$1" = "remove" ] || [ "\$1" = "purge" ]; then
     if command -v launchctl >/dev/null 2>&1; then
-        launchctl bootout system "\$LAUNCHD_PLIST" 2>/dev/null || true
+        launchctl bootout system/com.iosdecrypthub.updated 2>/dev/null || true
         launchctl bootout system/com.iosdecrypthub.sessions 2>/dev/null || true
+    fi
+    for _BASE in \$ROOT_BASES; do
+        _B="\${_BASE%/}"
+        rm -f "\${_B}/private/var/run/idhjd-v1.sock" 2>/dev/null || true
+        rm -rf "\${_B}/var/mobile/Library/Caches/com.iosdecrypthub" 2>/dev/null || true
+        rm -rf "\${_B}/var/mobile/Library/Caches/com.iosdecrypthub.manager" 2>/dev/null || true
+        rm -f "\${_B}/var/log/iosdecrypthub-updated.log" 2>/dev/null || true
+        rm -f "\${_B}/var/log/iosdecrypthub-sessions.log" 2>/dev/null || true
+        rm -f "\${_B}/var/mobile/Library/Preferences/com.iosdecrypthub.updated.lock" 2>/dev/null || true
+        rm -f "\${_B}/var/log/com.iosdecrypthub.updated.lock" 2>/dev/null || true
+    done
+    rm -f "${PREFIX}/var/log/com.iosdecrypthub.updated.lock" 2>/dev/null || true
+    if command -v uicache >/dev/null 2>&1; then
+        uicache -u "${PREFIX}/Applications/$APP_NAME.app" 2>/dev/null || uicache -a 2>/dev/null || true
     fi
 fi
 if [ "\$1" = "purge" ]; then
     rm -rf "${PREFIX}/usr/lib/IOSDecryptHub"
-    rm -f "/var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist"
-    rm -f "/var/mobile/Library/Preferences/com.iosdecrypthub.updater.request.plist"
+    rm -f "${PREFIX}/var/log/com.iosdecrypthub.updater.state.plist"
+    rm -f "${PREFIX}/var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist"
+    rm -f "${PREFIX}/var/mobile/Library/Preferences/com.iosdecrypthub.manager.plist"
+    for _BASE in \$ROOT_BASES; do
+        _B="\${_BASE%/}"
+        rm -rf "\${_B}/private/var/db/idhjd-v1"
+        rm -f "\${_B}/var/mobile/Library/Preferences/com.iosdecrypthub.loader.plist"
+        rm -f "\${_B}/var/mobile/Library/Preferences/com.iosdecrypthub.manager.plist"
+        rm -f "\${_B}/var/mobile/Library/Preferences/com.iosdecrypthub.updater.request.plist"
+        rm -f "\${_B}/var/mobile/Library/Preferences/com.iosdecrypthub.updater.state.plist"
+        rm -f "\${_B}/var/mobile/Library/Preferences/com.iosdecrypthub.enabledBundles.plist"
+        rm -f "\${_B}/var/mobile/Library/Preferences"/.idh-scope-* 2>/dev/null || true
+        rm -f "\${_B}/var/log/com.iosdecrypthub.updater.state.plist"
+    done
 fi
 exit 0
 POSTRM
@@ -457,7 +516,7 @@ POSTRM
     find "$PKG_STAGE" -type d -exec chmod 0755 {} +
     find "$PKG_STAGE" -type f -exec chmod 0644 {} +
     chmod 0755 "$PKG_STAGE/DEBIAN"
-    chmod 0755 "$PKG_STAGE/DEBIAN"/postinst "$PKG_STAGE/DEBIAN"/postrm
+    chmod 0755 "$PKG_STAGE/DEBIAN"/prerm "$PKG_STAGE/DEBIAN"/postinst "$PKG_STAGE/DEBIAN"/postrm
     chmod 0755 "$PKG_STAGE/${PREFIX}/Applications/$APP_NAME.app/$APP_NAME"
     chmod 0755 "$PKG_STAGE/${PREFIX}/usr/lib/IOSDecryptHub/$DAEMON_BIN"
     chmod 0755 "$PKG_STAGE/${PREFIX}/usr/lib/IOSDecryptHub/updated.sh"
