@@ -1,3 +1,25 @@
+# 2026-12-21 v2.0.6 & idh-cli 2.0.4 稳定性、安全预检与可观测性收口（#1–#9 两批提交）
+
+- **第一批（commit `b6de191`）**：
+  - **#1 导入桩 `hook_inline` 硬拒绝**：安装前检测 `__stubs`/`__auth_stubs`/`__objc_stubs` 并在占 slot 前拒绝，回显解析出的 `stub_target` 与 `symbol` 引导改用 `hook_import`；同时在 `hook_inline` 安装回执中提示软卸载不还原 16B patch（需重启 App 彻底清空）。
+  - **#2 Agent 层自动补齐 `process_generation`**：`dh_session_agent.m` 对已由外层 `call[@"processGeneration"]` 校验通过的转发请求自动补齐必填内层 `process_generation`；`dh_capability_dispatch.m` 对只读操作误传 `$.process_generation` 明确提示改用 `processGeneration`；文档注明 `idh_list_capabilities`（CLI/MCP）与设备端 `/api/device` `capabilities.list` 的边界。
+  - **#3 `capture_memory` 截断回显与热调**：上限提升至 64KB（默认仍为 256B）；事件 `eventContext` 与 `detail` 显式回显 `captureLogicalLength`/`captureCapturedLength`/`captureTruncated`；`hook_inline` 支持传 `update_slot` 热调已有 slot 的 `capture_max_bytes`。
+  - **#5 mid-function 16B 预检**：`analysis_check_mid_function_patch` 在函数体内安装 inline hook 前反汇编被覆写的 16 字节，遇 PC-relative/分支指令（`cbz`/`cbnz`/`tbz`/`tbnz`/`b`/`b.cond`/`bl`/`adr`/`adrp`/`ldr literal` 等）或函数内存在跳入 `[addr+4, addr+16)` 的分支时直接拒绝并点名冲突指令。
+  - **#9 `fast_read` 独立读通道与并发门限**：daemon（`_domainRequests` 4→8）与 Agent 拆出 `fast_read`（并发 4）、`wait`（并发 1）、`ordinary`（并发 1）三通道，避免重调用期间阻塞 `query_events`/`get_event`/`get_stats` 等只读操作，并在 `busy` 响应回带 `lane`/`queue_depth`/`retry_after_ms`。
+- **第二批（commit `2f0130e`）**：
+  - **#6 `capture_multi` 放开 `x0`–`x28` 与细粒度报错**：入口允许 `x0`–`x28`（禁止 `x29`/`x30` FP/LR），按寄存器越界、长度超限、窗口数超限、语法错误拆出清晰原因。
+  - **#7 ASLR 漂移硬拒绝**：`hook_inline` 增补 `expected_symbol`/`expected_vmaddr`/`image_uuid` 校验并在回执返回当前 `image_uuid`；裸 `addr` 校验不匹配时在占 slot 前硬拒绝。
+  - **#8 Windows JSON 管道默认 ASCII 编码**：`idh` 在 Windows 非 TTY 管道输出自动启用 `ensure_ascii=True`，并保留 `--ensure-ascii` 显式开关。
+  - **#4 文档与预览补全**：`dh_event.m` 为 `payload.memory[]` 等 `hex` 对象附带有界 `asciiPreview`/`utf8Preview`；Schema 与技能文档补齐 `payload.returnValue` 示例与 dyld shared cache 需 `allow_external_image:true` 说明。
+- **验证边界**：Mac Xcode iOS SDK 双架构（Rootless + RootHide）构建、`capability_validation_test.py`（1002 例）、`capability_domains_test.py`（43/43）、`batch1_fixes_20261221_test.py`（9/9）、`batch2_fixes_20261221_test.py`（5/5）、`device_service_test.py`、`offline_app_recovery_test.py` 与 CLI 全量 `pytest`（203/203）全绿；真机回归待用户侧实装验证。
+
+# 2026-12-20 二进制分析/内存读取/事件查询体验与准确性收口（P1-6/7、P2-8/9/11/12、P3-14）
+
+- **P1-6（`disassemble_function` 导入桩与非代码段防护）**：`dh_macho_sections.h` 新增全段/节定位与 stub/code 判别；`analysis.m` 新增 `analysis_disassemble_stub` 并在启发式回退中同时识别 `ret`/`retaa`/`retab` 与开头 8 条内的 `br`/`braa` 桩跳转；`dh_capability_analysis.m` 对 `__stubs`/`__auth_stubs`/`__objc_stubs` 仅返回单桩指令（通常 3 条）并附带解析到的 `stub_target`/`symbol`，对数据段直接拒绝并提示改用 `read_memory`。
+- **P1-7（`symbolicate` 数据段去伪符号）**：`analysis_address_info` 覆盖所有已映射 Mach-O 段，输出 `kind`（`code`/`stub`/`data`/`unknown`）、`segment`、`section`；数据段仅接受精确 `offset==0` 符号，不再返回大偏移 `dladdr_nearest` 伪符号。
+- **P2-8 / P2-9 / P2-11 / P2-12**：`list_loaded_images` 增补 `scope`/`path` 过滤及 `has_more`/`next_offset`；`read_memory` 单次上限提至 256KB 并支持 `encoding="base64"` 与可选 `include_hexdump`；`read_file` 增补 `offset` 与 `base64`/`hex` 分片；`correlate_request` 增补 `summary`、`limit`（默认 100）、`only_matched`、`dedupe`、`group_by`、`fields`；`query_events` 增补 `fields` 投影与 `detail_max_bytes` 截断；`read_app_events`/`get_stats` schema 补齐分类映射与 `byCategory` 口径说明。
+- **验证状态**：本机 Windows 已通过 `tests/capability_domains_test.py`（43/43）与 `tests/analysis_and_events_fixes_20261220_test.py`（13/13）源码与边界检查；Mac 原生编译/夹具（`capability_validation_test.py`、`make deb`）及真机复测待在 Mac/设备侧执行，不以主机源码检查冒充原生编译或真机验收。
+
 # 2026-12-19 describe_args 不再在命中线程枚举全类表
 
 - `hook_method` 的 `describe_args` / `capture_return` 在命中线程调用 `dh_describe_arg`，后者经 `dh_is_runtime_class` → `objc_copyClassList` 校验 isa。`objc_copyClassList` 会 realize 所有类，在 Swift 应用中可能触发单例元数据初始化，在任意后台线程崩溃或死锁（Instagram 459.1 已复现，见 issue [#23](https://github.com/decrypthub/IOSDecryptHub/issues/23)）。
@@ -165,7 +187,7 @@ RootHide本地落盘根因为mobile优先Documents不可写，已用真实I/O选
 
 ## 2026-11-26：进程内工具端口默认只绑回环（1.28.52 之后，未发布）
 
-- 注入进程自带的 HTTP 服务（越狱包 `8089..8108`）原本 bind `0.0.0.0`，还带通配 ACAO，没有任何鉴权，等于把文件、符号、Dump 和事件接口开给同网段任何人。改动前实测：Windows 直连 `http://192.168.200.148:8089/` 返回 200 和完整面板 HTML。
+- 注入进程自带的 HTTP 服务（越狱包 `8089..8108`）原本 bind `0.0.0.0`，还带通配 ACAO，没有任何鉴权，等于把文件、符号、Dump 和事件接口开给同网段任何人。改动前实测：Windows 直连 `http://192.168.1.11:8089/` 返回 200 和完整面板 HTML。
 - 现在越狱变体（`DH_DEVICE_SESSIONS`）跟随 `idhjd` 的口径：默认只绑 `127.0.0.1`，`idhjd` 的 `listen-remote` 标记（`src/session/idh_session_ipc.m` 的 `IDHSessionRemotePath`，不再另写字面量）存在才放开局域网。巨魔版没有守护进程、端口就是产品入口，保持监听局域网不变。
 - 同时删掉通配 ACAO 与 `Allow-Headers: *` 预检：面板由本服务同源吐出，不需要跨源授权；留着它等于给设备上任何网页/WebView 一条跨源读 key/iv/明文的通道。响应里不再有任何 `Access-Control-Allow-*`，同机网页跨源 GET/预检会被浏览器拦掉（本项按代码与同源关系判定，没有做浏览器侧真机复验）。
 - `/api/stats` 和 MCP `get_stats` 增加 `port` / `listen`（`loopback` | `any`）；`port` 才是「服务有没有起来」的判据，`listen` 只表示绑定策略。

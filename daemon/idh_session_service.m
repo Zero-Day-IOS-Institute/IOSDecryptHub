@@ -33,6 +33,10 @@ static const NSUInteger defaultMaxBytes = 2 * 1024 * 1024;
 static const NSTimeInterval defaultRecordSeconds = 300;
 static const NSUInteger maxStoredEventsPerApp = 20000;
 static const NSTimeInterval heartbeatSeconds = 5;
+#ifndef IDH_ALIVE_GRACE_SECONDS
+#define IDH_ALIVE_GRACE_SECONDS 20
+#endif
+static const NSTimeInterval aliveGraceSeconds = IDH_ALIVE_GRACE_SECONDS;
 static const uint64_t maxJSONInteger = 9007199254740991ULL;
 
 static NSString *stringValue(id value, NSUInteger maximum) {
@@ -162,7 +166,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     _presence = [NSMutableDictionary new];
     _replaced = [NSMutableDictionary new];
     _forwards = [NSMutableDictionary new];
-    _domainRequests = dispatch_semaphore_create(4);
+    _domainRequests = dispatch_semaphore_create(8);
     _apiStatus = @"starting";
     _appSettings = [[IDHAppSettings alloc] initWithPath:
         [IDHSessionStateDirectory stringByAppendingPathComponent:@"app-settings-v2.json"]];
@@ -225,7 +229,13 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
         NSDictionary *entry = _presence[generation];
         pid_t pid = [entry[@"pid"] intValue];
         BOOL exited = pid > 1 && kill(pid, 0) == -1 && errno == ESRCH;
-        BOOL quiet = now - [entry[@"seen"] doubleValue] > heartbeatSeconds;
+        BOOL alive = pid > 1 && !exited;
+        BOOL inFlight = NO;
+        for (IDHForward *fw in _forwards.allValues) {
+            if ([fw.generation isEqualToString:generation]) { inFlight = YES; break; }
+        }
+        NSTimeInterval ttl = alive ? aliveGraceSeconds : heartbeatSeconds;
+        BOOL quiet = (!inFlight || !alive) && (now - [entry[@"seen"] doubleValue] > ttl);
         if (exited || quiet) [stale addObject:generation];
     }
     [_presence removeObjectsForKeys:stale];
@@ -337,6 +347,32 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     return identity;
 }
 
+static BOOL isFastReadTool(NSString *name) {
+    static NSSet<NSString *> *fastReads;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fastReads = [NSSet setWithArray:@[
+            @"query_events", @"get_event", @"get_stats", @"list_hooks", @"agent_ping",
+            @"get_capabilities", @"get_diag", @"get_capture_coverage", @"read_memory",
+            @"symbolicate", @"list_loaded_images", @"list_images", @"list_imports",
+            @"get_macho_info", @"get_memory_mapping", @"query_noise", @"get_call",
+            @"dump_status", @"list_files", @"read_file", @"list_keychain_items",
+            @"get_flow_state", @"get_async_tasks", @"get_async_registrations",
+            @"get_flow_diagnostics", @"get_unwind_state", @"get_timer_state",
+            @"get_operation_state", @"get_swift_state", @"get_swift_tasks",
+            @"get_swift_events", @"get_dispatch_entry_state", @"get_control_trace_state",
+            @"get_webkit_probe", @"trace_live_read", @"resolve_symbol",
+        ]];
+    });
+    return [name isKindOfClass:NSString.class] && [fastReads containsObject:name];
+}
+
+static NSString *forwardLane(NSString *name) {
+    if ([name isEqual:@"wait_events"]) return @"wait";
+    if (isFastReadTool(name)) return @"fast_read";
+    return @"ordinary";
+}
+
 - (NSDictionary *)beginForwardLocked:(NSString *)name arguments:(NSDictionary *)arguments {
     if (![name isKindOfClass:NSString.class] || !name.length || name.length > 64) return failure(@"invalid_arguments");
     NSDictionary *identity = [self processIdentity:arguments];
@@ -345,13 +381,29 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     // Scope controls new work, not the lifetime of an already resident image.
     if (!IDHSessionModeEnabled() || !scopeContains(_scopePath, identity[@"bundleId"]))
         return failure(@"scope_or_mode_disabled");
-    // Keep the original ordinary-operation serialization, but reserve a
-    // separate bounded lane for wait_events so a long poll cannot freeze reads.
-    if (_forwards.count >= 64) return failure(@"busy");
-    BOOL waiting = [name isEqual:@"wait_events"];
-    for (IDHForward *existing in _forwards.allValues)
-        if ([existing.generation isEqual:generation] && [existing.name isEqual:@"wait_events"] == waiting)
-            return failure(@"busy");
+    // Three isolated lanes per generation: wait (1), fast_read (4), ordinary/heavy (1).
+    // Fast read-only operations (query_events/get_stats/get_event/agent_ping) never stall behind slow objc_call/find_xrefs.
+    if (_forwards.count >= 64) {
+        return @{@"ok": @NO, @"error": @"busy", @"lane": @"global",
+                 @"queue_depth": @(_forwards.count), @"maxInFlight": @64, @"retry_after_ms": @500};
+    }
+    NSString *lane = forwardLane(name);
+    NSUInteger laneCap = [lane isEqual:@"fast_read"] ? 4 : 1;
+    NSMutableArray<NSString *> *inLane = [NSMutableArray array];
+    for (IDHForward *existing in _forwards.allValues) {
+        if ([existing.generation isEqual:generation] && [forwardLane(existing.name) isEqual:lane]) {
+            [inLane addObject:existing.name ?: @""];
+        }
+    }
+    if (inLane.count >= laneCap) {
+        return @{@"ok": @NO, @"error": @"busy",
+                 @"lane": lane,
+                 @"queue_depth": @(_forwards.count),
+                 @"lane_in_flight": @(inLane.count),
+                 @"maxInFlight": @(laneCap),
+                 @"retry_after_ms": [lane isEqual:@"fast_read"] ? @250 : @500,
+                 @"in_flight": inLane.count == 1 ? inLane.firstObject : [inLane componentsJoinedByString:@","]};
+    }
     NSMutableDictionary *forwarded = [arguments mutableCopy] ?: [NSMutableDictionary new];
     [forwarded removeObjectForKey:@"bundleId"];
     [forwarded removeObjectForKey:@"processGeneration"];
@@ -416,6 +468,11 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     dispatch_sync(queue, ^{
         if (_forwards[call.callID] == call) [_forwards removeObjectForKey:call.callID];
         if (wait == 0 && call.result) {
+            if (call.generation && _presence[call.generation]) {
+                NSMutableDictionary *refreshed = [_presence[call.generation] mutableCopy];
+                refreshed[@"seen"] = @(NSProcessInfo.processInfo.systemUptime);
+                _presence[call.generation] = refreshed;
+            }
             result = call.result;
         } else {
             NSDictionary *entry = call.generation ? _presence[call.generation] : nil;
@@ -445,7 +502,7 @@ static NSDictionary *projectEvent(id value, NSString *generation) {
     // Four long domain calls must never consume all eight Unix workers needed
     // by Agent presence/results. Admission never waits or adds another queue.
     if (dispatch_semaphore_wait(_domainRequests, DISPATCH_TIME_NOW))
-        return IDHDeviceResponse(requestId,IDHCapabilityError(@"busy",@{@"maxInFlight":@4}));
+        return IDHDeviceResponse(requestId,IDHCapabilityError(@"busy",@{@"lane":@"daemon",@"maxInFlight":@8,@"queue_depth":@8,@"retry_after_ms":@500}));
     @try {
         NSString *operation=[request isKindOfClass:NSDictionary.class]?request[@"operation"]:nil;
         NSDictionary *response=IDHCapabilityExecuteSafely(operation, ^{

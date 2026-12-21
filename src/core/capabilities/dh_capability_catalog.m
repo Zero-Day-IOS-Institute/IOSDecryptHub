@@ -36,7 +36,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"disassemble_function",
-            @"description": @"Disassemble the function containing `address` into structured instructions. LC_FUNCTION_STARTS normalizes an interior address to the real function start. Use byte_offset=next_byte_offset to page within that function (1024 instructions per response); decode_start is the page start and resolved_start/end remain the function bounds. Collect every page before claiming full coverage. Falls back to a low-confidence ret heuristic without metadata; paging then refuses. ARM64 constant reconstruction is local to each returned page.",
+            @"description": @"Disassemble the function containing `address` into structured instructions. LC_FUNCTION_STARTS normalizes an interior address to the real function start. Import/ObjC stubs (__stubs/__auth_stubs/__objc_stubs) return only that single stub (typically 3 instructions) with resolved stub_target/symbol instead of scanning across the stub table. Non-executable data sections (e.g. __TEXT,__const / __DATA) are rejected with guidance to use read_memory. Use byte_offset=next_byte_offset to page within a function (1024 instructions per response).",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
@@ -62,7 +62,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         @{@"name":@"get_memory_mapping",@"description":@"Read the current process mapping at an address, following nested submaps while retaining the original query. Reports actual leaf protection and bounded raw kernel walk; does not grant permissions or modify mappings.",@"inputSchema":@{@"type":@"object",@"required":@[@"address"],@"properties":@{@"address":@{@"type":@"string"}}}},
         @{
             @"name": @"symbolicate",
-            @"description": @"Resolve an address to its image and containing function. LC_FUNCTION_STARTS takes precedence over dladdr so stripped images return a high-confidence synthetic sub_<addr> instead of an unrelated exported symbol with a huge offset. Inspect symbol_source/confidence before treating a label as authoritative.",
+            @"description": @"Resolve an address to its image, Mach-O segment/section, kind (code|stub|data|unknown), and containing function or stub target. LC_FUNCTION_STARTS takes precedence over dladdr for code; non-code/data sections (e.g. __TEXT,__const / __DATA) never return low-confidence large-offset dladdr_nearest pseudo-symbols (they return found=false, kind='data' unless an exact offset-0 symbol matches).",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
@@ -115,17 +115,50 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"objc_call",
-            @"description": @"Invoke an Objective-C method and return its result. Validates live object pointers via isa check and blocks unsafe GPBMessage alloc/init. Arguments accept plain strings, null, JSON numbers (auto-unboxed for scalar params), {$intptr: N}, or typed objects: {type:'int|uint|bool|pointer|object|data|string|null', value/hex/base64}. class_method:true calls a +method; instance calls need object (live address).",
+            @"description": @"Invoke an Objective-C method using ARM64 NSInvocation (supports double/float, scalars, strings, data, objects, handles, and blocks with optional callback recording). Validates live object pointers via isa check, blocks unsafe GPBMessage alloc/init, skips unsafe -description on placeholder classes, and supports retain:true to pin return values in a bounded TTL handle pool.",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
                     @"class": @{@"type": @"string", @"description": @"Class name"},
-                    @"selector": @{@"type": @"string", @"description": @"Selector, e.g. \"maHWP__unpliableness:errCode:\""},
+                    @"selector": @{@"type": @"string", @"description": @"Selector, e.g. \"initWithDouble:\" or \"numberWithDouble:\""},
                     @"class_method": @{@"type": @"boolean", @"description": @"true for a +method (default false)"},
-                    @"args": @{@"type": @"array", @"description": @"Argument list (0..6 entries): string, null, number (scalar), {$intptr:N}, or typed descriptor {type:'int|uint|bool|pointer|object|data|string|null', value/hex/base64}"},
-                    @"object": @{@"type": @"string", @"description": @"Live receiver address (hex) for an instance method (validated via isa check before dispatch)"},
+                    @"args": @{@"type": @"array", @"description": @"Argument list (0..6 entries): string, null, number (scalar/double/float), {$intptr:N}, or typed descriptor {type:'int|uint|bool|float|double|pointer|sel|object|handle|data|string|block|null', value/hex/base64/arity/record_callback/label}"},
+                    @"object": @{@"type": @"string", @"description": @"Live receiver address (hex) or h_... handle id for an instance method"},
+                    @"handle": @{@"type": @"string", @"description": @"Retained handle_id returned by a previous retain:true call"},
+                    @"retain": @{@"type": @"boolean", @"description": @"true to retain the returned ObjC object in the bounded TTL handle pool and return handle_id"},
+                    @"retain_ttl_sec": @{@"type": @"number", @"minimum": @1, @"maximum": @600, @"description": @"Optional handle TTL in seconds (default 300, max 600)"},
+                    @"release_handle": @{@"type": @"string", @"description": @"Optional handle_id to release from the handle pool"},
+                    @"release_handles": @{@"type": @"array", @"items": @{@"type": @"string"}, @"description": @"Optional list of handle_ids to release"},
                 },
-                @"required": @[@"selector"],
+            },
+        },
+        @{
+            @"name": @"objc_build_gpb",
+            @"description": @"Safely construct, populate, and optionally serialize or retain a GPBMessage subclass in one atomic call (+message -> runtime-typed setters including double/float/data/handle/nested GPB -> optional -data). Never invokes unsafe GPB alloc/init.",
+            @"inputSchema": @{
+                @"type": @"object",
+                @"properties": @{
+                    @"class": @{@"type": @"string", @"description": @"GPBMessage subclass name"},
+                    @"fields": @{@"type": @"object", @"description": @"Map of property/setter names to values (scalars, double/float, strings, {type:'data',hex/base64}, {type:'handle',value}, or nested {class,fields})"},
+                    @"serialize": @{@"type": @"boolean", @"description": @"Call -data and return serialized_hex/base64 (default true)"},
+                    @"retain": @{@"type": @"boolean", @"description": @"Retain the constructed message in the handle pool and return handle_id (default false)"},
+                    @"retain_ttl_sec": @{@"type": @"number", @"minimum": @1, @"maximum": @600, @"description": @"Optional handle TTL in seconds (default 300, max 600)"},
+                },
+                @"required": @[@"class"],
+            },
+        },
+        @{
+            @"name": @"find_instances",
+            @"description": @"Find live heap instances of an Objective-C class via bounded Darwin malloc_zone_t enumeration and exact isa matching (with optional subclass matching). Read-only, zero heap blind-scanning.",
+            @"inputSchema": @{
+                @"type": @"object",
+                @"properties": @{
+                    @"class": @{@"type": @"string", @"description": @"Exact Objective-C class name to find live instances of"},
+                    @"limit": @{@"type": @"integer", @"minimum": @1, @"maximum": @500, @"description": @"Maximum instances to return (default 50, max 500)"},
+                    @"include_subclasses": @{@"type": @"boolean", @"description": @"Also match subclasses of class (default false)"},
+                    @"time_budget_ms": @{@"type": @"integer", @"minimum": @200, @"maximum": @8000, @"description": @"Cooperative scan budget in milliseconds (default 5000, max 8000)"},
+                },
+                @"required": @[@"class"],
             },
         },
         @{
@@ -148,12 +181,14 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"read_memory",
-            @"description": @"Read process memory at `address` and return a hex + ASCII hexdump. Safe against unmapped addresses. For inspecting data/keys/structs (not code).",
+            @"description": @"Read process memory at `address` (up to 256KB per call, returning next_address when truncated). Safe against unmapped addresses. Use encoding='base64' for large tables/buffers; hexdump defaults to true for <=4KB hex reads and false for larger/base64 reads.",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
                     @"address": @{@"type": @"string", @"description": @"In-process address"},
-                    @"size": @{@"type": @"number", @"description": @"Bytes to read (default 256, max 4096)"},
+                    @"size": @{@"type": @"number", @"minimum": @1, @"maximum": @262144, @"description": @"Bytes to read (default 256, max 262144)"},
+                    @"encoding": @{@"type": @"string", @"enum": @[@"hex", @"base64"], @"description": @"Payload encoding: hex (default) or base64 (more compact for large reads)"},
+                    @"include_hexdump": @{@"type": @"boolean", @"description": @"Include formatted ASCII hexdump (default true for <=4KB hex reads, false otherwise; capped at 16KB)"},
                 },
                 @"required": @[@"address"],
             },
@@ -185,14 +220,16 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"list_loaded_images",
-            @"description": @"Complete dyld image map without import-table filtering. Returns path, UUID, scope (app/system/external), load address, slide, executable range, and FairPlay metadata. Use this to find injected dylibs and choose an analysis image.",
+            @"description": @"Complete dyld image map without import-table filtering. Supports scope (all|app|external|system), query/path substring filters, include_system, and offset/limit paging (returns has_more and next_offset). Tip: pass scope='app' or include_system=false to avoid hundreds of system dyld shared-cache images.",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
+                    @"scope": @{@"type": @"string", @"enum": @[@"all", @"app", @"external", @"system"], @"description": @"Filter by image scope (overrides include_system when not 'all')"},
                     @"query": @{@"type": @"string", @"description": @"Optional case-insensitive substring filter on image name or full path"},
-                    @"include_system": @{@"type": @"boolean", @"description": @"Include system/shared-cache images (default true)"},
-                    @"offset": @{@"type": @"number", @"description": @"Paging offset (default 0)"},
-                    @"limit": @{@"type": @"number", @"description": @"Max images returned (default 200, max 500)"},
+                    @"path": @{@"type": @"string", @"description": @"Optional case-insensitive substring filter on full image path"},
+                    @"include_system": @{@"type": @"boolean", @"description": @"Include system/shared-cache images when scope is omitted or 'all' (default true)"},
+                    @"offset": @{@"type": @"integer", @"minimum": @0, @"description": @"Paging offset (default 0; follow next_offset while has_more=true)"},
+                    @"limit": @{@"type": @"integer", @"minimum": @1, @"maximum": @500, @"description": @"Max images returned per page (default 200, max 500)"},
                 },
             },
         },
@@ -292,7 +329,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         // ---- 取证: 读 ----
         @{
             @"name": @"get_stats",
-            @"description": @"Forensic overview: captured-event counts per category, capture toggles, host process info, hook health, on-disk log bytes, noise counts.",
+            @"description": @"Forensic overview: retained in-memory DHLogStore event counts per category (byCategory includes both built-in crypto/net/file hooks and dynamic hooks — dynamic hooks record into 'other' — and is distinct from list_hooks per-slot hit counters), capture toggles, host process info, hook health, on-disk log bytes, noise counts.",
             @"inputSchema": @{@"type": @"object", @"properties": @{}},
         },
         @{
@@ -327,6 +364,8 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"since_ts_ms": @{@"type": @"number", @"description": @"Only events with timestampMs >= this"},
                     @"until_ts_ms": @{@"type": @"number", @"description": @"Only events with timestampMs <= this"},
                     @"stack_contains": @{@"type": @"string", @"description": @"Only events whose call stack contains this substring (e.g. an address/module)"},
+                    @"fields": @{@"type": @"array", @"maxItems": @32, @"items": @{@"type": @"string"}, @"description": @"Optional field projection per event summary, e.g. [\"seq\",\"categoryName\",\"algorithm\",\"operation\",\"outputHexPreview\",\"inLen\",\"outLen\"]"},
+                    @"detail_max_bytes": @{@"type": @"integer", @"minimum": @0, @"maximum": @65536, @"description": @"Truncate each event's detail field to at most N chars (0 clears detail; useful for net events with large headers)"},
                     @"limit": @{@"type": @"number", @"description": @"Max results (default 100, max 1000)"},
                 },
             },
@@ -363,7 +402,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"correlate_request",
-            @"description": @"Anchor on a captured network request (net_seq) and gather all crypto/keychain/net events within window_ms, sorted by deltaMs. Base64-decodes the request headers and reports which event's output matches each — 'matches' lists every header→event hit; 'match' surfaces the primary one (X-Validator first, else the first). Pass match_header to restrict to one header.",
+            @"description": @"Anchor on a captured network request (net_seq) and correlate crypto/keychain/net events within window_ms. Always runs reverse-matching across ALL events in the window and returns compact summary counts (top 20 category/algorithm pairs) alongside bounded events (default limit 100). Use only_matched=true, dedupe=true, group_by, limit, or fields to keep large windows compact.",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
@@ -372,6 +411,11 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"include": @{@"type": @"array", @"items": @{@"type": @"string"}, @"description": @"Categories to include, e.g. [\"digest\",\"hmac\",\"sym\",\"keychain\",\"net\"] (default all)"},
                     @"same_thread_only": @{@"type": @"boolean", @"description": @"Only events on the anchor's thread (default false)"},
                     @"match_header": @{@"type": @"string", @"description": @"Restrict reverse-match to one request header (e.g. \"X-Validator\"); default scans all base64 headers"},
+                    @"limit": @{@"type": @"integer", @"minimum": @0, @"maximum": @1000, @"description": @"Max events returned in events[] (default 100, max 1000; 0 returns summary + matches only)"},
+                    @"only_matched": @{@"type": @"boolean", @"description": @"Only include events whose seq appears in match.matches (default false)"},
+                    @"dedupe": @{@"type": @"boolean", @"description": @"Deduplicate identical (category, algorithm, outLen, outputHexPreview) events and add repeatCount (default false)"},
+                    @"group_by": @{@"type": @"string", @"enum": @[@"none", @"algorithm", @"category"], @"description": @"Optional grouped breakdown in groups[] (default none)"},
+                    @"fields": @{@"type": @"array", @"maxItems": @32, @"items": @{@"type": @"string"}, @"description": @"Optional field projection for events[], e.g. [\"seq\",\"category\",\"deltaMs\",\"algorithm\",\"outputHexPreview\"]"},
                 },
                 @"required": @[@"net_seq"],
             },
@@ -432,12 +476,14 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
         @{
             @"name": @"read_file",
-            @"description": @"Preview a sandbox file (Documents/Library/tmp) or read-only bundle Info.plist as UTF-8 text, decoded XML plist, or hex dump.",
+            @"description": @"Read a sandbox file (Documents/Library/tmp) or read-only bundle Info.plist. Supports auto text/plist/hexdump preview or exact raw chunks via encoding='base64'|'hex' with offset/limit (up to 256KB per raw chunk; follow next_offset for larger files such as objc_export_data or spill_to_file outputs).",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
                     @"path": @{@"type": @"string", @"description": @"Relative sandbox file path (Documents/Library/tmp) or 'Info.plist'"},
-                    @"limit": @{@"type": @"number", @"description": @"Max bytes to preview (default 4096)"},
+                    @"offset": @{@"type": @"integer", @"minimum": @0, @"description": @"Byte offset to start reading from (default 0)"},
+                    @"limit": @{@"type": @"integer", @"minimum": @1, @"maximum": @524288, @"description": @"Max bytes to read (default 4096 for auto, 262144 for base64/hex; max 262144 raw / 524288 auto)"},
+                    @"encoding": @{@"type": @"string", @"enum": @[@"auto", @"base64", @"hex"], @"description": @"Output format: auto (default text/plist/hexdump), base64, or hex"},
                 },
                 @"required": @[@"path"],
             },
@@ -537,17 +583,17 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"describe_max_bytes": @{@"type": @"number", @"description": @"describe_args 预览字节上限 (1..16384, 默认 1024; 别名 preview_bytes)"},
                     @"preview_bytes": @{@"type": @"number", @"description": @"describe_max_bytes 别名 (1..16384, 默认 1024)"},
                     @"describe_depth": @{@"type": @"number", @"description": @"describe_args 展开容器递归深度 (0..3, 默认 1)"},
-                    @"capture_return": @{@"type": @"boolean", @"description": @"true 时记录该函数返回值（x0；NSData→hex / NSString→文本 / 其它→description）。命中会变成两条事件：进入一条、返回一条（带 ret=）。代价是这层栈帧留到原函数返回；默认 false"},
+                    @"capture_return": @{@"type": @"boolean", @"description": @"true 时记录该函数返回值（post 路径）。leave 事件 payload.returnValue 示例：{\"value\":\"0x1\",\"type\":\"Q\",\"requested\":true,\"available\":true}（ObjC 对象额外附 \"object\":{...}）。默认 false"},
                     @"capture_after": @{@"type": @"boolean", @"description": @"true 时把 capture_memory 的 ptr_arg 当成「调用之后才写好的输出缓冲」读（CCHmac 的 digest 出参、CCCrypt 的密文出参）。必须配 capture_memory 指定 ptr_arg；会自动启用返回值记录（post 路径）。默认 false"},
-                    @"capture_multi": @{@"type": @"string", @"description": @"多窗口抓取: 一次 hook 同时记录多个寄存器指向的内存, 换寄存器不必重启进程（一个 inline 目标只能装一个 hook 且槽位不回收）。语法 \"x0:64,x3:32,x5:128\"，寄存器 x0-x8，:N 为字节数，省略则用 capture_max_bytes。结果以 win xN @addr = N bytes: hex 写进事件 detail。默认关闭"},
-                    @"capture_ret_multi": @{@"type": @"string", @"description": @"返回值寄存器的多窗口(仅 post 路径)。语法同 capture_multi。用于「函数返回 (status, buffer)」这种 ABI —— 那块内存在返回后可能立刻被释放, 只能在这里读。结果以 ret xN @addr = N bytes: hex 写进 detail"},
+                    @"capture_multi": @{@"type": @"string", @"description": @"多窗口抓取: 一次 hook 同时记录多个寄存器指向的内存, 换寄存器不必重启进程（最多 9 个窗口）。语法 \"x0:64,x22:128\"，支持寄存器 x0-x28（禁止 x29/x30），:N 为字节数（1..65536），省略则用 capture_max_bytes。完整结果在 get_event 的 payload.memory[]（含 hex + asciiPreview/utf8Preview）。默认关闭"},
+                    @"capture_ret_multi": @{@"type": @"string", @"description": @"返回值寄存器的多窗口(仅 post 路径，仅支持 x0/x1)。语法 \"x0:64,x1:32\"。结果在 payload.memory[]（含 hex + asciiPreview/utf8Preview）。"},
                     @"capture_memory": @{
                         @"type": @"object",
-                        @"description": @"命中瞬间按寄存器参数抓一段内存到事件 input(hex/utf8)。不会事后回读, 因此能在缓冲区释放/复用前拿到 key、IV、明文。标准 crypto hook 全空时, 这是抓静态链接加密库 key 的主要手段: 先用 list_imports 找 mlock/memcpy/read/send 等「指针+长度」导入, 再在此配置。ptr_arg 是 x 寄存器索引(0..8), len_arg 指定哪个寄存器是长度(-1=固定抓 max_bytes), max_bytes 上限 8192。例: mlock 的 key 缓冲 → {ptr_arg:0, len_arg:1, max_bytes:4096}",
+                        @"description": @"命中瞬间按寄存器参数抓一段内存到事件 input(hex/utf8)。事件 detail 与 eventContext 会回显 captureLogicalLength/captureCapturedLength/captureTruncated。ptr_arg 是 x 寄存器索引(0..8), len_arg 指定长度寄存器(-1=固定抓 max_bytes), max_bytes 默认 256 上限 65536（大载荷建议显式 opt-in 或配合 spill_to_file）。已安装槽位可用 update_slot + capture_memory.max_bytes 原地热调上限。",
                         @"properties": @{
                             @"ptr_arg":   @{@"type": @"number", @"description": @"指针参数所在 x 寄存器索引 0..8; 默认 0"},
                             @"len_arg":   @{@"type": @"number", @"description": @"长度参数所在 x 寄存器索引 0..8; -1 表示用 max_bytes 固定长度; 默认 -1"},
-                            @"max_bytes": @{@"type": @"number", @"description": @"单次最多拷贝字节数 1..8192; 默认 256"},
+                            @"max_bytes": @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"单次最多拷贝字节数 1..65536; 默认 256"},
                         },
                     },
                 },
@@ -567,17 +613,17 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
                     @"describe_max_bytes": @{@"type": @"number", @"description": @"describe_args 对 NSData/NSString 的预览字节上限 (1..16384, 默认 1024; 别名 preview_bytes)"},
                     @"preview_bytes": @{@"type": @"number", @"description": @"describe_max_bytes 别名 (1..16384, 默认 1024)"},
                     @"describe_depth": @{@"type": @"number", @"description": @"describe_args 展开 NSArray/NSDictionary 容器的递归深度 (0..3, 默认 1)"},
-                    @"capture_return": @{@"type": @"boolean", @"description": @"true 时记录该函数返回值（x0；NSData→hex / NSString→文本 / 其它→description）。命中会变成两条事件：进入一条、返回一条（带 ret=）。代价是这层栈帧留到原函数返回；默认 false"},
+                    @"capture_return": @{@"type": @"boolean", @"description": @"true 时记录该函数返回值（post 路径）。leave 事件 payload.returnValue 示例：{\"value\":\"0x1\",\"type\":\"Q\",\"requested\":true,\"available\":true}（ObjC 对象额外附 \"object\":{...}）。默认 false"},
                     @"capture_after": @{@"type": @"boolean", @"description": @"true 时把 capture_memory 的 ptr_arg 当成「调用之后才写好的输出缓冲」读（CCHmac 的 digest 出参、CCCrypt 的密文出参）。必须配 capture_memory 指定 ptr_arg；会自动启用返回值记录（post 路径）。默认 false"},
-                    @"capture_multi": @{@"type": @"string", @"description": @"多窗口抓取: 一次 hook 同时记录多个寄存器指向的内存, 换寄存器不必重启进程（一个 inline 目标只能装一个 hook 且槽位不回收）。语法 \"x0:64,x3:32,x5:128\"，寄存器 x0-x8，:N 为字节数，省略则用 capture_max_bytes。结果以 win xN @addr = N bytes: hex 写进事件 detail。默认关闭"},
-                    @"capture_ret_multi": @{@"type": @"string", @"description": @"返回值寄存器的多窗口(仅 post 路径)。语法同 capture_multi。用于「函数返回 (status, buffer)」这种 ABI —— 那块内存在返回后可能立刻被释放, 只能在这里读。结果以 ret xN @addr = N bytes: hex 写进 detail"},
+                    @"capture_multi": @{@"type": @"string", @"description": @"多窗口抓取: 一次 hook 同时记录多个寄存器指向的内存, 换寄存器不必重启进程（最多 9 个窗口）。语法 \"x0:64,x22:128\"，支持寄存器 x0-x28（禁止 x29/x30），:N 为字节数（1..65536），省略则用 capture_max_bytes。完整结果在 get_event 的 payload.memory[]（含 hex + asciiPreview/utf8Preview）。默认关闭"},
+                    @"capture_ret_multi": @{@"type": @"string", @"description": @"返回值寄存器的多窗口(仅 post 路径，仅支持 x0/x1)。语法 \"x0:64,x1:32\"。结果在 payload.memory[]（含 hex + asciiPreview/utf8Preview）。"},
                     @"capture_memory": @{
                         @"type": @"object",
-                        @"description": @"命中瞬间按 x 寄存器参数抓一段内存到事件 input。x0=self, x1=_cmd, x2..=方法参数。用于 ObjC 方法参数里裸指针+长度的加密缓冲。",
+                        @"description": @"命中瞬间按 x 寄存器参数抓一段内存到事件 input（x0=self, x1=_cmd, x2..=参数）。事件 detail 与 eventContext 会回显 captureLogicalLength/captureTruncated；已安装槽位可用 update_slot + capture_memory.max_bytes 原地热调。",
                         @"properties": @{
                             @"ptr_arg":   @{@"type": @"number", @"description": @"指针参数所在 x 寄存器索引 0..8; 默认 0"},
                             @"len_arg":   @{@"type": @"number", @"description": @"长度参数所在 x 寄存器索引 0..8; -1 表示用 max_bytes 固定长度; 默认 -1"},
-                            @"max_bytes": @{@"type": @"number", @"description": @"单次最多拷贝字节数 1..8192; 默认 256"},
+                            @"max_bytes": @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"单次最多拷贝字节数 1..65536; 默认 256"},
                         },
                     },
                 },
@@ -590,25 +636,34 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
-                    @"module":  @{@"type": @"string", @"description": @"Loaded image name/path, e.g. \"libsystem_kernel.dylib\" or \"/var/jb/usr/lib/libfoo.dylib\"; omit to search RTLD_DEFAULT"},
+                    @"module":  @{@"type": @"string", @"description": @"Loaded image name/path (alias: image), e.g. \"libsystem_kernel.dylib\"; omit for main executable when using rva/vmaddr"},
+                    @"image":   @{@"type": @"string", @"description": @"Alias for module; combine with rva or vmaddr to survive ASLR across app restarts"},
                     @"symbol":  @{@"type": @"string", @"description": @"Exported symbol name, e.g. \"getpid\" or \"_ZN...\""},
-                    @"addr":    @{@"type": @"string", @"description": @"Absolute executable address (hex string like \"0x1004a2b30\" or number); use instead of symbol when the target is not exported"},
+                    @"addr":    @{@"type": @"string", @"description": @"Absolute executable address (hex string like \"0x1004a2b30\" or number); validated against app bundle, stubs, and function starts"},
+                    @"rva":     @{@"type": @"string", @"description": @"Offset from image load_address (hex or number); ASLR-safe across app restarts"},
+                    @"vmaddr":  @{@"type": @"string", @"description": @"Unslid Mach-O vmaddr (hex or number); ASLR-safe across app restarts (recommended over raw addr)"},
+                    @"expected_symbol": @{@"type": @"string", @"description": @"Optional ASLR guard: hard-refuse install if resolved symbol at target does not match expected_symbol"},
+                    @"expected_vmaddr": @{@"type": @"string", @"description": @"Optional ASLR guard: hard-refuse install if target's unslid vmaddr does not match expected_vmaddr"},
+                    @"image_uuid": @{@"type": @"string", @"description": @"Optional ASLR/build guard: hard-refuse install if resolved image LC_UUID does not match image_uuid"},
+                    @"allow_mid_function": @{@"type": @"boolean", @"description": @"Allow patching inside a function body (default false). Still pre-checked via Capstone and hard-refused if the overwritten 16B contains PC-relative/branch instructions or is jumped into by intra-function branches."},
+                    @"allow_external_image": @{@"type": @"boolean", @"description": @"Explicitly allow raw addr outside the target app bundle (default false; required when targeting dyld shared-cache/libsystem functions by raw addr)"},
+                    @"allow_stub": @{@"type": @"boolean", @"description": @"Deprecated: Mach-O import/ObjC stubs (__stubs/__auth_stubs/__objc_stubs) are always hard-refused before slot allocation because a 16-byte patch corrupts adjacent 12-byte stubs; use hook_import or stub_target instead"},
                     @"label":   @{@"type": @"string", @"description": @"Display name for list_hooks"},
                     @"describe_args": @{@"type": @"boolean", @"description": @"true 时把前几个参数里像可打印 C 字符串的内容记进事件（与 hook_import 一致）；默认 false",},
                     @"describe_max_bytes": @{@"type": @"number", @"description": @"describe_args 预览字节上限 (1..16384, 默认 1024; 别名 preview_bytes)"},
                     @"preview_bytes": @{@"type": @"number", @"description": @"describe_max_bytes 别名 (1..16384, 默认 1024)"},
                     @"describe_depth": @{@"type": @"number", @"description": @"describe_args 展开容器递归深度 (0..3, 默认 1)"},
-                    @"capture_return": @{@"type": @"boolean", @"description": @"true 时记录该函数返回值（x0；NSData→hex / NSString→文本 / 其它→description）。命中会变成两条事件：进入一条、返回一条（带 ret=）。代价是这层栈帧留到原函数返回；默认 false"},
+                    @"capture_return": @{@"type": @"boolean", @"description": @"true 时记录该函数返回值（post 路径）。leave 事件 payload.returnValue 示例：{\"value\":\"0x1\",\"type\":\"Q\",\"requested\":true,\"available\":true}（ObjC 对象额外附 \"object\":{...}）。默认 false"},
                     @"capture_after": @{@"type": @"boolean", @"description": @"true 时把 capture_memory 的 ptr_arg 当成「调用之后才写好的输出缓冲」读（CCHmac 的 digest 出参、CCCrypt 的密文出参）。必须配 capture_memory 指定 ptr_arg；会自动启用返回值记录（post 路径）。默认 false"},
-                    @"capture_multi": @{@"type": @"string", @"description": @"多窗口抓取: 一次 hook 同时记录多个寄存器指向的内存, 换寄存器不必重启进程（一个 inline 目标只能装一个 hook 且槽位不回收）。语法 \"x0:64,x3:32,x5:128\"，寄存器 x0-x8，:N 为字节数，省略则用 capture_max_bytes。结果以 win xN @addr = N bytes: hex 写进事件 detail。默认关闭"},
-                    @"capture_ret_multi": @{@"type": @"string", @"description": @"返回值寄存器的多窗口(仅 post 路径)。语法同 capture_multi。用于「函数返回 (status, buffer)」这种 ABI —— 那块内存在返回后可能立刻被释放, 只能在这里读。结果以 ret xN @addr = N bytes: hex 写进 detail"},
+                    @"capture_multi": @{@"type": @"string", @"description": @"多窗口抓取: 一次 hook 同时记录多个寄存器指向的内存, 换寄存器不必重启进程（最多 9 个窗口）。语法 \"x0:64,x22:128\"，支持寄存器 x0-x28（禁止 x29/x30），:N 为字节数（1..65536），省略则用 capture_max_bytes。完整结果在 get_event 的 payload.memory[]（含 hex + asciiPreview/utf8Preview）。默认关闭"},
+                    @"capture_ret_multi": @{@"type": @"string", @"description": @"返回值寄存器的多窗口(仅 post 路径，仅支持 x0/x1)。语法 \"x0:64,x1:32\"。结果在 payload.memory[]（含 hex + asciiPreview/utf8Preview）。"},
                     @"capture_memory": @{
                         @"type": @"object",
-                        @"description": @"命中瞬间按 x 寄存器参数抓一段内存到事件 input（x0..x8）。",
+                        @"description": @"命中瞬间按 x 寄存器参数抓一段内存到事件 input（x0..x8）。事件 detail 与 eventContext 会回显 captureLogicalLength/captureCapturedLength/captureTruncated；已安装槽位可用 update_slot + capture_memory.max_bytes 原地热调上限（1..65536，默认 256）。",
                         @"properties": @{
                             @"ptr_arg":   @{@"type": @"number", @"description": @"指针参数所在 x 寄存器索引 0..8；默认 0"},
                             @"len_arg":   @{@"type": @"number", @"description": @"长度参数所在 x 寄存器索引 0..8；-1 表示用 max_bytes 固定长度；默认 -1"},
-                            @"max_bytes": @{@"type": @"number", @"description": @"单次最多拷贝字节数 1..8192；默认 256"},
+                            @"max_bytes": @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"单次最多拷贝字节数 1..65536；默认 256"},
                         },
                     },
                 },
@@ -645,7 +700,7 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
         },
     ];
     NSMutableArray *tools = [NSMutableArray array];
-    NSSet *mutations = [NSSet setWithArray:@[@"hook_method", @"hook_inline", @"hook_import", @"unhook", @"trace_function", @"objc_call", @"run_hook_selftest", @"trace_live_arm", @"trace_live_cancel", @"run_live_selftest"]];
+    NSSet *mutations = [NSSet setWithArray:@[@"hook_method", @"hook_inline", @"hook_import", @"unhook", @"trace_function", @"objc_call", @"objc_build_gpb", @"run_hook_selftest", @"trace_live_arm", @"trace_live_cancel", @"run_live_selftest"]];
     for (NSDictionary *definition in base) {
         NSMutableDictionary *d = [definition mutableCopy];
         NSMutableDictionary *schema = [d[@"inputSchema"] mutableCopy];
@@ -655,6 +710,15 @@ NSArray<NSDictionary *> *DHCapabilityOperationDefinitions(void) {
             properties[@"process_generation"] = @{@"type": @"string", @"description": @"Current processGeneration from get_capabilities; stale/missing generations are rejected before mutation"};
             NSMutableArray *required = [schema[@"required"] mutableCopy] ?: [NSMutableArray array];
             [required addObject:@"process_generation"]; schema[@"required"] = required;
+        }
+        if ([name hasPrefix:@"hook_"]) {
+            properties[@"update_slot"] = @{@"type": @"integer", @"minimum": @0, @"maximum": @255, @"description": @"Hot-update capture_memory.max_bytes (1..65536) in-place on an already-installed active hook slot without altering its patch or ABI"};
+            properties[@"describe_max_bytes"] = @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"Preview byte cap for NSData/NSString (1..65536; default 1024, or 4096 when capture_return=true; alias preview_bytes)"};
+            properties[@"preview_bytes"] = @{@"type": @"number", @"minimum": @1, @"maximum": @65536, @"description": @"Alias for describe_max_bytes (1..65536)"};
+            properties[@"spill_to_file"] = @{@"type": @"boolean", @"description": @"Spill large captured NSData/NSString payloads to sandbox tmp/idh-captures/<gen>/... and return file_path readable via read_file"};
+            properties[@"max_hits"] = @{@"type": @"integer", @"minimum": @0, @"maximum": @1000000, @"description": @"Auto soft-pause threshold (default 10000; 0 = unlimited; marks partial:true when reached)"};
+            properties[@"sample_every"] = @{@"type": @"integer", @"minimum": @1, @"maximum": @100000, @"description": @"Record 1 in N hits (default 1)"};
+            properties[@"arg_contains"] = @{@"type": @"string", @"maxLength": @127, @"description": @"Case-insensitive substring filter on described args/detail; unmatched hits are not logged"};
         }
         if ([name hasPrefix:@"hook_"] && ![name isEqualToString:@"hook_method"]) {
             properties[@"abi"] = @{@"type": @"object", @"description": @"Required for C post capture: fixed GPR declaration, no variadic/float/aggregate/exception unwinding",
