@@ -8,13 +8,13 @@ IDH 是面向 **AI Agent** 的 iOS 运行时取证利器与逆向分析神器。
 
 IDH 专供桌面 Agent / AI Agent 设计和调用：把全部 iOS 运行时取证、逆向与分析能力直接交给 AI Agent（这里的 Agent 指电脑侧自动化/AI 客户端，不是注入在 iOS App 内的运行 Agent）。设备能力、连接、导出与 MCP 全部保留，电脑侧交互面收敛为标准 MCP 与命令行。
 
-## 正式版本（2.0.5）
+## 正式版本（2.1.0）
 
-CLI **2.0.5** 匹配越狱完整包 **2.0.7+**（iOS 15+，首选产品合同 4 并平滑兼容 2.0.4 的合同 3；IPC 3、设备 API 1、完整设置 schema 2）。每次设备操作核对实际协议合同（同协议 `2.x.y` 手机端小版本平滑兼容，不再锁死补丁号），不支持旧版 v1 协议自动转换或降级。
+CLI **2.1.0** 匹配越狱完整包 **2.0.7+**（iOS 15+，首选产品合同 4 并平滑兼容 2.0.4 的合同 3；IPC 3、设备 API 1、完整设置 schema 2）。每次设备操作核对实际协议合同（同协议 `2.x.y` 手机端小版本平滑兼容，不再锁死补丁号），不支持旧版 v1 协议自动转换或降级。
 
 - **5 分钟实战上手**：见 [QUICKSTART.md](QUICKSTART.md)（含一键自检 `idh doctor`、Claude Code / Codex MCP 配置与 AI 逆向 Prompt 示例）
 - **内置 7 套 AI 逆向与取证 Skill**：`idh skills` 或 MCP `idh_list_skills` / `idh_get_skill`（自动 6 小时热更新）
-- **CLI 安装与更新**：PyPI（`ios-decrypt-hub` 2.0.5）与 GitHub Releases（桌面端组件包）
+- **CLI 安装与更新**：PyPI（`ios-decrypt-hub` 2.1.0）与 GitHub Releases（桌面端组件包）
 - **手机端安装与更新**：签名 APT 源 `https://ios.decrypthub.com`（Sileo / Zebra）或 [IOSDecryptHub v2.0.7 Release](https://github.com/decrypthub/IOSDecryptHub/releases/tag/v2.0.7)
 
 设备仍是注入许可、运行进程、配置回执和原始记录的真源。Manager 通过本机接口使用同一设备服务，不依赖电脑 CLI。范围和验证边界见[架构/验收记录](docs/ARCHITECTURE_DECOUPLING_2026-11-28.md)。
@@ -86,15 +86,19 @@ idh mcp --target <CONNECTION_ID>
 idh mcp --endpoint http://<HOST>:8088 --no-saved
 ```
 
-MCP仅由CLI对外提供。标准客户端读取到固定五个工作流工具；动态设备能力通过发现接口获取，因此App从离线到上线不依赖客户端刷新缓存的工具清单。
+MCP仅由CLI对外提供。标准客户端读取到固定十个稳定工具（基础设备/工作流 + 高阶探索组合 + 内置 Skill）；动态设备能力通过发现接口获取，因此App从离线到上线不依赖客户端刷新缓存的工具清单。
 
 | MCP工具 | 用途 |
 |---|---|
+| `idh_quick_triage` | 一键只读侦察：一次返回在线进程、聚焦目标统计、当前动态 Hook、App 镜像（ASLR 基址/UUID）与推荐下一步 |
+| `idh_read_memory_chain` | 指针链多跳读取（支持绝对地址或 ASLR `main+0x...`/`image+0x...` + 最多 8 跳偏移 + ARM64e PAC 剥离），自动解码 hex/ASCII/u32/u64/cString |
+| `idh_batch_operations` | 单次往返顺序执行 1..16 个 IDH 领域操作，共享进程代并严格保留每步 `allow_mutation=true` 写门禁 |
 | `idh_list_processes` | 真实在线进程身份；空列表不等同设备离线 |
 | `idh_list_capabilities` | 当前设备/进程能力目录（仅 CLI/MCP 侧提供；直调设备 `/api/device` 请用 `capabilities.list`）；支持 `names` 精确查、`match`、`offset`/`limit` 分页与 `detail=full` |
-| `idh_call_operation` | 按精确operation和arguments调用；写操作需`allow_mutation=true`（自动同步内层 `process_generation`） |
-| `idh_process_snapshot` | 进程/诊断/完整设置快照，绑定进程代，不声称运行时原子快照 |
+| `idh_call_operation` | 按精确operation和arguments调用（单进程省略代际时自动绑定并返回 `_resolvedProcess`，报错内联 `expectedSchema`/`similarOperations`）；写操作需`allow_mutation=true` |
+| `idh_process_snapshot` | 进程/诊断/完整设置快照（单进程可省略 `bundleId`/`processGeneration`），绑定进程代，不声称运行时原子快照 |
 | `idh_export_events` | 共用固定边界归档流程，原子发布本地文件并返回路径/SHA/范围 |
+| `idh_list_skills` / `idh_get_skill` | 读取内置/热更新的 7 套 iOS 逆向取证 Playbook（纯本机只读） |
 
 ### 口径与分类对照
 
