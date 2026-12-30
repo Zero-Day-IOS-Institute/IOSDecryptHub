@@ -23,7 +23,7 @@ static int unixListener(void) {
     struct sockaddr_un address = {.sun_family = AF_UNIX};
     strlcpy(address.sun_path, path, sizeof(address.sun_path));
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd >= 0 && bind(fd, (void *)&address, sizeof(address)) == 0 && chmod(path, 0666) == 0 && listen(fd, 8) == 0)
+    if (fd >= 0 && bind(fd, (void *)&address, sizeof(address)) == 0 && chmod(path, 0666) == 0 && listen(fd, 16) == 0)
         return fd;
     if (fd >= 0) close(fd);
     return -1;
@@ -64,7 +64,7 @@ static void handleLocal(int fd, IDHSessionService *service, dispatch_queue_t sta
 
 static void serveMach(mach_port_t port, IDHSessionService *service, dispatch_queue_t stateQueue) {
     dispatch_queue_t acceptQueue=dispatch_queue_create("com.iosdecrypthub.mach.accept",DISPATCH_QUEUE_SERIAL);
-    dispatch_semaphore_t workers=dispatch_semaphore_create(8);
+    dispatch_semaphore_t workers=dispatch_semaphore_create(16);
     dispatch_async(acceptQueue, ^{
         for(;;) {
             @autoreleasepool {
@@ -91,10 +91,23 @@ static void serveMach(mach_port_t port, IDHSessionService *service, dispatch_que
     });
 }
 
+static void handleLoopback(int fd, const IDHLoopbackServer *loopback, IDHSessionService *service, dispatch_queue_t stateQueue) {
+    IDHMachPeer peer;
+    if (IDHLoopbackServerVerifyClient(loopback, fd, 1000, &peer) != 0) return;
+    // Re-resolve in root from the kernel-verified PID, not a supplied bundle/PID.
+    NSString *executable = IDHSessionExecutablePath(peer.pid);
+    char canonical[PATH_MAX];
+    if (executable && realpath(peer.executable, canonical) &&
+        [executable isEqualToString:@(canonical)]) {
+        NSData *audit = [NSData dataWithBytes:peer.audit length:sizeof(peer.audit)];
+        handleVerifiedLocal(fd, service, stateQueue, executable, peer.pid, audit);
+    }
+}
+
 static dispatch_source_t serve(int fd, void (^handler)(int)) {
     fcntl(fd, F_SETFL, O_NONBLOCK);
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
-    dispatch_semaphore_t workers = dispatch_semaphore_create(8);
+    dispatch_semaphore_t workers = dispatch_semaphore_create(16);
     dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, queue);
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });
     dispatch_source_set_event_handler(source, ^{
@@ -147,6 +160,19 @@ int main(void) {
         if(machPort==MACH_PORT_NULL){NSLog(@"idhjd: Mach check-in failed in current launchd domain");return 1;}
         dispatch_queue_t state = dispatch_queue_create("com.iosdecrypthub.session.state", DISPATCH_QUEUE_SERIAL);
         serveMach(machPort,service,state);
+        static IDHLoopbackServer loopbackServer = { .listen_fd = -1 };
+        dispatch_source_t loopbackSource = nil;
+        if (IDHLoopbackServerListen(&loopbackServer) == 0) {
+            loopbackSource = serve(loopbackServer.listen_fd, ^(int client) {
+                handleLoopback(client, &loopbackServer, service, state);
+            });
+            NSLog(@"idhjd: authenticated loopback IPC ready on 127.0.0.1:%u", (unsigned)loopbackServer.port);
+        } else {
+            NSLog(@"idhjd: authenticated loopback IPC unavailable: %s", strerror(errno));
+        }
+        if (IDHMachPublishBootstrapState(IDH_MACH_SERVICE, loopbackServer.listen_fd >= 0 ? &loopbackServer : NULL) != 0) {
+            NSLog(@"idhjd: bootstrap state publish skipped: %s", strerror(errno));
+        }
         dispatch_source_t local = serve(fd, ^(int client) { handleLocal(client, service, state); });
         IDHHTTPListener *http = [[IDHHTTPListener alloc] initWithPort:IDH_SESSION_PORT
             handler:^(int client) { IDHSessionHandleHTTP(client, service, state); }];
@@ -165,7 +191,8 @@ int main(void) {
             }
         });
         dispatch_resume(timer);
-        __attribute__((objc_precise_lifetime)) NSArray *listeners = @[local, timer];
+        __attribute__((objc_precise_lifetime)) NSMutableArray *listeners = [NSMutableArray arrayWithObjects:local, timer, nil];
+        if (loopbackSource) [listeners addObject:loopbackSource];
         (void)listeners;
         NSLog(@"idhjd: local IPC ready");
         dispatch_main();

@@ -384,6 +384,11 @@ static NSDictionary *normalizeDeviceArguments(NSDictionary *arguments, NSDiction
         @[@"bundleId", @"bundle_id"],
         @[@"processGeneration", @"process_generation"],
         @[@"processGenerations", @"process_generations"],
+        @[@"address", @"addr"],
+        @[@"image", @"module"],
+        @[@"limit", @"max_results"],
+        @[@"size", @"length"],
+        @[@"classMethod", @"class_method"],
     ];
     for (NSArray<NSString *> *pair in pairs) {
         NSString *camel = pair[0], *snake = pair[1];
@@ -565,8 +570,8 @@ static uint64_t forwardTimeoutSeconds(NSString *name, NSDictionary *arguments) {
 - (NSDictionary *)deviceRequest:(id)request queue:(dispatch_queue_t)queue {
     id requestId=[request isKindOfClass:NSDictionary.class]?request[@"requestId"]:nil;
     // HTTP and authenticated local SDK calls share this admission limit.
-    // Four long domain calls must never consume all eight Unix workers needed
-    // by Agent presence/results. Admission never waits or adds another queue.
+    // At most eight long domain calls must never consume all sixteen Mach/Unix workers
+    // needed by Agent presence/results. Admission never waits or adds another queue.
     if (dispatch_semaphore_wait(_domainRequests, DISPATCH_TIME_NOW))
         return IDHDeviceResponse(requestId,IDHCapabilityError(@"busy",@{@"lane":@"daemon",@"maxInFlight":@8,@"queue_depth":@8,@"retry_after_ms":@500}));
     @try {
@@ -1005,6 +1010,8 @@ static uint64_t forwardTimeoutSeconds(NSString *name, NSDictionary *arguments) {
     if ([tool isEqualToString:@"oop_scan_crypto"]) return IDHOopScanCrypto(arguments);
     if ([tool isEqualToString:@"oop_sample_threads"]) return IDHOopSampleThreads(arguments);
     if ([tool isEqualToString:@"oop_hw_watch"]) return IDHOopHwWatch(arguments);
+    if ([tool isEqualToString:@"oop_list_images"]) return IDHOopListImages(arguments);
+    if ([tool isEqualToString:@"oop_vm_regions"]) return IDHOopVmRegions(arguments);
     return failure(@"unknown_tool");
 }
 @end

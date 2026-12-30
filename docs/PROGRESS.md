@@ -1,3 +1,38 @@
+# 2026-12-30 IDH 深度 OLLVM/VMP 逆向能力审计 17 项系统性修复与全链路升级（`v2.2.0` / `cli 2.4.0` / `decrypthub-vmp-core>=0.2.0`）
+
+- **CLI & MCP 层修复（`IDH-01`, `IDH-03`, `IDH-05`, `IDH-06`, `IDH-13`, `IDH-17`）**：
+  - `cli/src/idh/device_mcp.py`：修复 `_build_vmp_live_bridge` 注入路径传 `"addr"`→`"address"` 并为 iOS `vmp_*` 工具注入可选 `pid` 参数，彻底恢复注入/Mode-0 双路实机仿真桥接；修复反转的 `indent=2` 缩进为紧凑 JSON 并新增 48 KiB 响应预算自动落盘守卫；新增暴露 `idh_pull_file`/`idh_pull_image`/`idh_dump_memory`（MCP 工具 21→24）；为 `idh_batch_operations` 失败步骤接入 `_enrich_call_error` 返回 `expectedSchema`。
+  - `cli/src/idh/application.py` & `cli/src/idh/device_api.py`：新增 30s TTL `_catalogue_cache`（遇 `stale_generation`/`process_changed`/`not_online`/`pid_reused` 立即失效）、连接级 `_conn_contract_verified` 避免 Keep-Alive 重复 `/health`、`_dynamic_rpc_timeout()` 对齐 Daemon 35–45s 重活预算；`read_memory_chain` 改用 iOS ARM64e `T0SZ=25` 39-bit PAC 掩码 `0x0000007FFFFFFFFF`；`pull_image` 新增 `full_macho=True` 完整重建全部可读 `LC_SEGMENT_64` 段并将 `cryptid` 置 0；`IDHSession` 新增 `oop_list_images`/`oop_vm_regions` 封装。
+- **Daemon & Transport 层修复（`IDH-04`, `IDH-05`, `IDH-07`, `IDH-12`, `IDH-16`, `IDH-17`）**：
+  - `daemon/idh_session_http.m`：实现有界 HTTP/1.1 Keep-Alive（64 req / 15s idle `poll()`）。
+  - `daemon/idh_device_apps.m`：`idh_spawn_mobile` 通过 `idh_data_container_for_bundle` 优先绑定目标 App 真实容器 `HOME`/`TMPDIR`。
+  - `daemon/idh_oop_observer.{h,inc.m}` & `daemon/idh_device_api.m` & `daemon/idh_session_service.m`：`IDHOopHwWatch` 实现每线程 ARM64 单步（`MDSCR_EL1.SS`）重装、不匹配断点返回 `KERN_FAILURE` 避免活锁、退出前 `MACH_RCV_TIMEOUT=0` 排空队列防 `EXC_CRASH` 并支持 `full_regs` + `mem_size`；新增免注入 `oop_list_images` 与 `oop_vm_regions`（设备操作 17→19，总能力 99→101）并在 `oop_sample_threads` 附注 `image+rva`；`IDHOopScanCrypto` 支持 `scan_mode:"all"|"keys"|"luts"`、分块扫描 >16 MiB 大段、50% RO 预算预留防堆密钥饿死并新增 `AES_INV_SBOX`/`AES_TE0`/`SM4_SBOX`/`CHACHA20_SIGMA`；`idh_session_service.m` 增加 Schema 驱动同义词归一。
+  - `src/session/idh_mach_transport.c`：RootHide `ipc-bootstrap.conf` 迁至可写 `<jbroot>/var/db/idhjd-v1/ipc-bootstrap.conf` 并增加 32-PID MRU 缓存快路径降低 `KERN_PROC_ALL` 扫描开销。
+- **Native Agent Core & Trace/Hook 修复（`IDH-02`, `IDH-03`, `IDH-07`–`IDH-11`, `IDH-13`–`IDH-15`, `IDH-17`）**：
+  - `src/core/fishhook.c`：禁止从运行期已被 `dyld` 覆写的 VM 读取 `LC_DYLD_CHAINED_FIXUPS`，改为 `open`+`pread` 读取磁盘原始 Mach-O（含 FAT slice 与 4B/8B `arm64e_stride` 修正），不可读时安全回退 `LC_DYSYMTAB`。
+  - `src/core/analysis.m`：`strip_pac` 在 ARM64e 改用硬件 `ptrauth_strip`（非 arm64e iOS 用 39-bit 掩码）；`find_string_refs` 独立处理 `__cfstring`（`ADRP+ADD`/`ADR` `+0x10` ASCII/UTF-16LE）；`disassemble`/`disassemble_func` 遇跳转表字输出 `.word` 并结合 `LC_FUNCTION_STARTS` 防早 `ret` 截断；`find_xrefs`/`find_function_refs`/`find_selector_refs` 补齐尾调用 `B`、`ADR`/`ADRP+ADD` 与 ARM64e PAC `BLRAA*`/`BRAA*`。
+  - `src/core/dump_manager.m` & `src/core/macho_dump.m`：砸壳临时目录与产物统一切换至 App 容器 `NSHomeDirectory()/tmp`；`dh_dump_list_images` 纳入容器 `Documents/`/`Library/` 动态库；脱壳写出前调用 `dh_thunk_restore_patched_bytes_in_buffer` 还原激活的 Dobby Inline Hook 跳板字节。
+  - `src/trace/qbdi_live.{h,m}` & `src/trace/qbdi_trace.{h,m}`：满容/超时即刻卸载 QBDI 回调并返回 `QBDI_BREAK_TO_VM`；`DH_LIVE_MAX_MEM` / `DH_TRACE_MAX_MEM` 提至 8；新增 `trace_mode:"compact"|"edges"`（最高 524,288 条）、`extra_modules`/`extra_ranges`；`trace_function` 补全 `x16_x30` + `nzcv`。
+  - `src/core/dh_thunk.{h,m}` & `src/trace/qbdi_control.m`：接入 `dh_describe_cstr`；`arg_contains` 后移至内存捕获后且仅命中计入 `max_hits`；新增 `capture_full_regs`/`capture_simd`；补齐 `capture_multi` ARM64 seqlock acquire fence；将 `DH_CONTROL_CHECKPOINT` 解耦至独立 512 槽控制池（`256..767`）；新增 `allow_mutation` 门控声明式 `override_return`/`override_args`（保持 `dh_capability_hooks.m` < 900 行）。
+  - `src/hooks/behavior/hook_dyld.m` & `src/hooks/behavior/hook_env.m`：`hooked_dyld_get_image_name` 补 `if (dh_in_hook) return real;`；补齐 `syscall(SYS_ptrace/SYS_sysctl)`、`task_get_exception_ports` 与 `opendir` 反调试/隐藏钩子。
+
+# 2026-12-29 IDH 发版前深度代码审计修复、palera1n Rootless IPC 修复（#29）与 `decrypthub-vmp-core` 独立包收敛（`v2.1.1` / `cli 2.3.1`）
+
+- **palera1n Rootless 两级沙箱兼容 IPC 修复（Issue #29，`src/session/idh_mach_transport.{h,c}`、`src/session/idh_session_ipc.m`、`src/loader.m`、`daemon/idhjd.m`、`build_deb.sh`）**：
+  - **问题根因**：Dopamine / RootHide 通过 `launchdhook` 放行 `cy:`/`lh:` 前缀 `mach-lookup`，而 palera1n Rootless 未 hook `launchd` 放行 `cy:`，导致目标 App 连接 `cy:com.decrypthub.idhjd.ipc.v4` 被 Seatbelt 沙箱拦截（`stage=mach_open errno=5`），所有 App 均无法完成 `loader_bootstrap` 与登记引擎。
+  - **两级渐进式传输**：第 0 级维持 `cy:` 直连零回归；第 1 级由 `idhjd` 启动时签发 per-boot Mach Sandbox Extension（`com.apple.app-sandbox.mach` + `com.apple.security.exception.mach-lookup.global-name`）并以 `fchmod(0644)` 原子写入 `${PREFIX}/usr/lib/IOSDecryptHub/ipc-bootstrap.conf`，客户端按需校验 root 属主/非软链/不可写后 `sandbox_extension_consume` 重试；第 2 级在自定义 SBPL 仍拒 Mach 时回退 `127.0.0.1` 特权端口（`900..1020`，完全独立于 8088 HTTP）的纯 C11 HMAC-SHA256 双向认证 + XNU `sysctl`/`proc_pidinfo`/`proc_pidfdinfo` 四元组唯一 UID 501 PID 核验，`connect()` 前标记 `dh_net_mark_internal_fd`；`prerm`/`postrm` 移除时清理 `ipc-bootstrap.conf`。新增 `tests/palera1n_ipc_fallback_test.{c,py}` 并接入 `verify_architecture.sh`、`run_pathless_host_tests.py`、`Makefile` 与 `.github/workflows/build.yml`。
+- **Native Agent & Daemon 核心修复**：
+  - `src/core/dh_thunk.m` & `src/core/dh_flow.{h,m}`：恢复 `b7e6fa1` 误删的 `const dh_hook_options *o = &g_slot_options[slot];` 消除 19 处编译阻断；新增零开销 `DHFlowHasActiveScope()` + `dh_thunk_early_post_guard()`，彻底修复暂停/过滤/禁用早退路径下 `longjmp`/异常逃逸导致的 `paused bridge accounting leaked`；`dh_thunk_list` 读取线程过滤快照改走 `thread_filter_seq` seqlock；同步修复 `src/core/dh_flow_selftest.m` `CFBridgingRetain` 限定符告警。
+  - `src/trace/qbdi_live.m`：新增 `disarm_if_matches()`（终态/淘汰时 CAS 清除 `armedSession`）与 64 槽延迟释放环 `retiredSessions[64]`，淘汰时立即释放大缓冲、延迟回收会话头，消除与无锁 `dh_live_claim`/`dh_live_control_claim` 的 UAF 竞态。
+  - `src/core/analysis.m`：修正 `arm64_is_adjacent_prologue` 位掩码（`0xFFC07FFFU == 0xA9807BFDU` + `0xFFE003E0U == 0xA9A003E0U`），消除漏判负偏移 `stp x29, x30, [sp, #-16]!` 序言；修正 `arm64_is_branch_island_veneer` `ADD` 掩码并补齐 ARM64e `BRAAZ`/`BRABZ`/`BRAA`/`BRAB` 判定。
+  - `daemon/idhjd.m`、`daemon/idh_http_listener.inc.m`、`daemon/idh_session_service.m`：将 `serveMach`/`serve`/`IDHHTTPListener` 工作并发由 `8` 提升至 `16`（`listen` backlog 同步提至 `16`），根治 `_domainRequests` 提至 `8` 后并发 8 个长请求饿死 Agent 心跳与 `agent_result` 的潜在死锁。
+  - `daemon/idh_oop_observer.inc.m`：`IDHOopScanCrypto` 增加 240B 跨 64KB 块重叠扫描缓冲防漏扫跨页 AES 密钥表/常量；`IDHOopHwWatch` 在 `oldCount == 0` 时显式调用 `task_set_exception_ports(..., MACH_PORT_NULL, ...)` 兜底解绑。
+  - `src/core/capabilities/dh_capability_events.m` & `src/core/dh_objc_ext.m`：`dh_normalize_pool_label` 通过 `dispatch_once` 缓存正则；`{type:"pointer"|"ptr"}` 拒绝负 `NSNumber`。
+- **PC 侧 `decrypthub-vmp-core` 独立包收敛、Prompts 与测试夹具修复**：
+  - VMP 18 模块核心已拆出并发布至独立共享包 `decrypthub-vmp-core 0.1.0`（纳入本次全部 iOS Mach-O `LC_DYLD_CHAINED_FIXUPS`、Darwin `svc #0x80`、Darwin 栈变参 ABI、`UC_CPU_ARM64_MAX` LSE、非 SVC 停机、Stack-VM `ldp`/`stp`、`x30` `sxtw`/`ldrsw` 及 ADH 侧瞬态 AES-128/256、DAG 防爆与加权 TraceDB 修复），IDH CLI 通过 `decrypthub-vmp-core>=0.1.0` 依赖引入并移除仓内 `cli/src/idh/vmp_core/` 副本。
+  - `cli/src/idh/prompts/` & `.gitattributes`：修正 `dynamic-hook-and-trace.md` 错误的 `objc_call` 描述符示例，强制 `cli/src/idh/prompts/**` LF 换行并重算 `index.json` 全部 LF SHA-256 摘要，消除 `PromptStore.update()` 校验失败。
+  - `tests/` & `tests/vmp_benchmark/`：`vmp_cc.py` 增加零依赖纯 Python FIPS-197 `_PureAES128ECB` 回退使无 `pycryptodome` 的 Mac/CI 可直接构建真机基准；同步更新 `agent_heartbeat_transport_test.py`、`agent_saturation_fixture.inc.m`、`dump_source_fence_test.py`、`objc_export_path_fixture.m`、`scope_writer_boundary_test.py` 并扩充 `tests/audit_fixes_20261229_test.py` 与 `cli/tests/test_audit_fixes_20261229.py`。
+
 # 2026-12-29 IDH 架构去债与线程/GCD 队列池可观测性加固（零 unwind 前置线程池过滤 + 安全 UTF-8 线程/队列元数据 + 三端强类型参数 SSOT 契约测试；待 Mac 编译与真机复测）
 
 - **Native Agent 线程与 GCD 队列池可观测性及前置过滤（`src/core/dh_event.m`、`src/core/dh_thunk.{h,m}`、`src/core/capabilities/dh_capability_{hooks,events,catalog}.m`）**：

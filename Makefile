@@ -17,7 +17,7 @@
 #
 # 依赖: macOS + Xcode (xcrun); 打 deb 另需 dpkg-deb / ldid / install_dylib
 
-VERSION := 2.1.0
+VERSION := 2.2.0
 # Actual bundled QBDI and Swift fixtures require iOS15; do not claim iOS14.
 PACKAGE_MIN_IOS := 15.0
 TARGET  := decrypt_helper.dylib
@@ -536,6 +536,10 @@ test-device-test-client:
 .PHONY: test-mach-transport
 test-mach-transport:
 	@python3 -B tests/mach_transport_contract_test.py
+
+.PHONY: test-palera1n-ipc-fallback
+test-palera1n-ipc-fallback:
+	@python3 -B tests/palera1n_ipc_fallback_test.py
 
 .PHONY: test-pathless-host
 test-pathless-host:
